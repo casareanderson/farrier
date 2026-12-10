@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — pip scan works on current pip
+
+- **pip scan fixed.** `plan_pip` ran `pip3 list --outdated --format=freeze`. pip 22.3 and later (pip 24 included)
+  reject that combination, and the error was read as "nothing outdated", so `pip: true` hosts never got pip
+  upgrades. The scan now uses `--format=json` and lists `name==installed -> latest`.
+- **A failed pip scan is an error.** No `pip3`, a non-zero exit, or output that isn't pip's JSON list now fails the
+  plan (`pip scan failed`), and `apply` refuses before any write. It used to be an empty list.
+- Tests use output captured from pip 24.0; the fake `ssh` now rejects `--outdated --format=freeze` like real pip.
+
 ## Unreleased — safety enforced at apply
 
 Security fixes: the hard rules in [docs/SAFETY.md](docs/SAFETY.md) were partly only printed by `plan`. They are now

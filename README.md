@@ -10,7 +10,7 @@ It never changes anything until you approve. `farrier` is the patcher extracted 
 
 ## What it does
 
-- Shows a dry-run before touching anything: `farrier plan` runs `apt-get -s full-upgrade` (after an `apt-get update`) over SSH and prints what would change, plus a plan hash. On hosts that opt in (`npm: true` / `pip: true`) it also runs an `npm outdated` scan of every `package.json` under `/srv`, `/opt` and `/var/www`, and `pip3 list --outdated` (`plan`, `scan`, `plan_apt`, `plan_npm`, `plan_pip`).
+- Shows a dry-run before touching anything: `farrier plan` runs `apt-get -s full-upgrade` (after an `apt-get update`) over SSH and prints what would change, plus a plan hash. On hosts that opt in (`npm: true` / `pip: true`) it also runs an `npm outdated` scan of every `package.json` under `/srv`, `/opt` and `/var/www`, and `pip3 list --outdated --format=json` (`plan`, `scan`, `plan_apt`, `plan_npm`, `plan_pip`).
 - Applies only the plan you approved: `apply` re-plans right before it changes anything and aborts if the plan hash differs from the one you approved (typed `YES`, `--yes`, or `--hash <h>`) (`preflight`).
 - Refuses to remove critical packages, at apply time too: a plan that removes `systemd`, `openssh-server`, `sudo`, `grub`, `libc6`, `linux-image` or a `proxmox-*`/`pve-*` meta package is REFUSED in `plan` and again in `apply`, before the snapshot or any write (`NEVER_REMOVE`). `autoremove` is simulated and skipped if it would remove one of them.
 - One apply per target at a time: a per-host `fcntl` lock (`host_lock`).
@@ -147,7 +147,7 @@ farrier/
 
 - Verified 2026-11-09: `./farrier -h` prints usage and exits 0. `./farrier plan myserver` over SSH against a live test target printed the plan above and exited 0 (apt simulate: 3 upgradable, 0 removals; no npm projects under `/srv`, `/opt`, `/var/www`).
 - `apply` was not run in the test environment — it upgrades the target and may reboot it. The Proxmox snapshot/rollback path needs a real `vmid`/`node` and is unmeasured; the code is in `snapshot()` and `apply()`.
-- The pip scan (only on hosts with `pip: true`) can silently report nothing: pip 24.0 (Debian, Python 3.12.3, 2026-11-09) rejects `pip list --outdated --format=freeze` — the combination errors with "List format 'freeze' cannot be used with the --outdated option" and `plan_pip` treats that as "nothing found". `apply` upgrades only what the plan listed, so in that case it upgrades nothing via pip.
+- The pip scan (only on hosts with `pip: true`) uses `pip3 list --outdated --format=json`. pip 24.0 rejects `--outdated --format=freeze`, which the scan used before; that error used to read as "nothing outdated". A pip scan that fails (no `pip3`, odd output) now stops `plan` and `apply` with `pip scan failed` instead.
 - Tests: `tests/test_farrier.py` (pytest, fake `ssh`) covers the refusal, drift, config, hypervisor, lock, opt-in, validation and rollback-hint paths; CI runs it on Python 3.12. The new apply path has not been run against a real host.
 - SSH only, key auth: no agent, no daemon, no recurring scheduler. `apply` runs apt with a 90-minute SSH timeout, npm/pip with 15-minute timeouts.
 - apt is the contract; npm and pip are opt-in and best-effort. A failing npm or pip step is reported ("npm skipped …"), never fatal to the apt result.
