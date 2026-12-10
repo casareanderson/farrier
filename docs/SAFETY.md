@@ -59,6 +59,17 @@ and part of the approved hash; `apply` upgrades only the pip packages the plan l
 apt succeeds, the patch is reported as done even if npm or pip failed — the message says which one skipped. The
 snapshot covers them only on a container with `vmid` set.
 
+### Host keys are pinned
+
+Every ssh run uses `StrictHostKeyChecking=yes` against one known_hosts file (`UserKnownHostsFile=<file>`,
+`GlobalKnownHostsFile=/dev/null`, `UpdateHostKeys=no`). Before connecting, `farrier` looks the target up in that file
+(after resolving aliases and ports with `ssh -G`) and refuses if there's no entry. That goes for the `node` too.
+`farrier` never adds, replaces or removes a pin: no `accept-new`, no `ssh-keyscan`, no `ssh-keygen -R`. Pin a box by
+checking its key out of band (e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on its console) and adding the
+line yourself.
+
+The file is the host's `known_hosts:` key, else `$FARRIER_KNOWN_HOSTS`, else `~/.ssh/known_hosts`.
+
 ### Validated before it reaches a shell
 
 `vmid` must be digits; `node` and `ssh` must be `[user@]host` (letters, digits, `.`, `_`, `-`; no leading `-`).

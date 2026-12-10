@@ -15,6 +15,8 @@ Hard rules (same as warden's patcher), enforced at apply time, not just printed 
   - One job at a time per target (a local per-host lock).
   - A snapshot is taken first wherever possible, and the rollback command is always in the report.
   - A config file that exists but can't be read is an error, never "no config".
+  - Host keys are pinned: ssh runs with StrictHostKeyChecking=yes against one known_hosts file, and a target (or
+    node) with no entry in it is refused before connecting. farrier never adds or changes a pin.
 
   farrier plan <host>                      dry-run: what would change (apt, + npm/pip when enabled) and its hash
   farrier apply <host> [--yes] [--hash H]  re-plan, check, snapshot, apply, report before/after + rollback
@@ -46,14 +48,50 @@ VMID_RE = re.compile(r"^\d+$")
 SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")   # [user@]host, alias or ipv4
 PIP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 BOOL_KEYS = ("sudo", "hypervisor", "npm", "pip")
+DEFAULT_KNOWN_HOSTS = "~/.ssh/known_hosts"   # per-host `known_hosts:` or $FARRIER_KNOWN_HOSTS override it
 NPM_DIRS = ("find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | xargs -r -n1 dirname | sort -u")
 HYPERVISOR_PROBE = "if command -v pveversion >/dev/null 2>&1 || [ -d /etc/pve ]; then echo __HYPERVISOR__; " \
                    "else echo __PLAIN__; fi"
 
 
-def ssh(host, cmd, timeout=600):
-    p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
-                       capture_output=True, text=True, timeout=timeout)
+# --- pinned ssh --------------------------------------------------------------------------------------------------
+# Kept to three small functions with the same shape as estate-common's planned `ssh_pinned` (argv(target,
+# known_hosts, timeout)), so that module can replace them later without touching the callers.
+
+def known_hosts_path(h=None):
+    return os.path.expanduser((h or {}).get("known_hosts") or os.environ.get("FARRIER_KNOWN_HOSTS")
+                              or DEFAULT_KNOWN_HOSTS)
+
+
+def pinned_ssh_argv(target, known_hosts, timeout=10):
+    """ssh argv that only trusts `known_hosts`: no new keys accepted, no keys rewritten, no global file."""
+    return ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout}", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "UpdateHostKeys=no", target]
+
+
+def require_pin(target, known_hosts):
+    """Refuse, before any connection, a target whose host key isn't in `known_hosts` (local lookups only)."""
+    if not os.path.isfile(known_hosts):
+        raise RuntimeError(f"known_hosts file {known_hosts} not found — pin {target}'s host key first "
+                           "(farrier never accepts a new key)")
+    # resolve aliases/ports the way ssh will (`ssh -G` reads the config, it doesn't connect)
+    p = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=30)
+    cfg = dict(ln.split(" ", 1) for ln in p.stdout.splitlines() if " " in ln) if p.returncode == 0 else {}
+    if not cfg.get("hostname"):
+        raise RuntimeError(f"can't resolve ssh target {target} (ssh -G failed) — refused")
+    name = cfg.get("hostkeyalias") or (cfg["hostname"] if cfg.get("port", "22") == "22"
+                                       else f"[{cfg['hostname']}]:{cfg['port']}")
+    p = subprocess.run(["ssh-keygen", "-F", name, "-f", known_hosts], capture_output=True, text=True, timeout=30)
+    if p.returncode != 0 or not p.stdout.strip():
+        raise RuntimeError(f"no pinned host key for {name} in {known_hosts} — verify its key out of band and add "
+                           "it; farrier never accepts a new key. Refused.")
+
+
+def ssh(host, cmd, timeout=600, known_hosts=None):
+    known_hosts = known_hosts or known_hosts_path()
+    require_pin(host, known_hosts)
+    p = subprocess.run(pinned_ssh_argv(host, known_hosts) + [cmd], capture_output=True, text=True, timeout=timeout)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
@@ -109,6 +147,8 @@ def validate_host(h):
         if isinstance(h["vmid"], bool) or not VMID_RE.match(str(h["vmid"])):
             die(f"vmid {h['vmid']!r} must be digits only")
         h["vmid"] = str(h["vmid"])
+    if h.get("known_hosts") is not None and (not isinstance(h["known_hosts"], str) or not h["known_hosts"].strip()):
+        die(f"known_hosts {h['known_hosts']!r} must be a file path")
     if h.get("node") is not None and (not isinstance(h["node"], str) or not SSH_TARGET_RE.match(h["node"])):
         die(f"node {h['node']!r} is not [user@]host")
     return h
@@ -118,7 +158,7 @@ def run(h, cmd, timeout=600):
     """Run on the target, as root via sudo when asked."""
     if h.get("sudo"):
         cmd = f"sudo sh -c {shq(cmd)}"
-    return ssh(h["ssh"], cmd, timeout=timeout)
+    return ssh(h["ssh"], cmd, timeout=timeout, known_hosts=known_hosts_path(h))
 
 
 def parse_removals(out):
@@ -232,7 +272,8 @@ def snapshot(h):
     validate_host(h)
     node = h.get("node") or h["ssh"]
     snap = "farrier-" + time.strftime("%Y%m%d%H%M")
-    rc, out = ssh(node, f"pct snapshot {h['vmid']} {snap} --description 'farrier'", timeout=600)
+    rc, out = ssh(node, f"pct snapshot {h['vmid']} {snap} --description 'farrier'", timeout=600,
+                  known_hosts=known_hosts_path(h))
     if rc != 0:
         raise RuntimeError(f"snapshot failed, NOT patching: {out.strip()[-200:]}")
     return snap, node

@@ -10,3 +10,4 @@ hosts:
     ssh: root@192.0.2.11
     vmid: "101"
     node: pve@192.0.2.1
+    # known_hosts: ~/.config/farrier/known_hosts   # pinned host keys (default ~/.ssh/known_hosts); no entry = refused

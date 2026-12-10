@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — host-key pinning
+
+- **Host keys are pinned.** Every ssh run now uses `StrictHostKeyChecking=yes`, `UserKnownHostsFile=<one file>`,
+  `GlobalKnownHostsFile=/dev/null` and `UpdateHostKeys=no`. Before connecting, the target (and the snapshot `node`)
+  is looked up in that file, after `ssh -G` resolves aliases and ports. No entry, or no file, is refused with nothing
+  sent to the box. farrier never adds or changes a pin.
+- New per-host `known_hosts:` (else `$FARRIER_KNOWN_HOSTS`, else `~/.ssh/known_hosts`). Validated at load.
+- **Breaking for unpinned hosts:** a box that worked only because your ssh config accepted new keys now needs its key
+  added to the file first.
+- The ssh layer is three small functions (`known_hosts_path`, `pinned_ssh_argv`, `require_pin`) shaped like the planned
+  shared `ssh_pinned` helper, so it can be swapped for that later.
+- Tests: strict argv, refusal before connecting (no pin, no file, unresolvable target, unpinned node), port/alias
+  lookup, option order, and one run against the real `ssh-keygen -F`.
+
 ## Unreleased — safety enforced at apply
 
 Security fixes: the hard rules in [docs/SAFETY.md](docs/SAFETY.md) were partly only printed by `plan`. They are now
