@@ -44,7 +44,7 @@ refreshing the lists between the check and the upgrade, a window of seconds.
 ### Snapshot first, rollback always
 
 When `vmid` + `node` are set, `farrier` snapshots before it touches anything, and the report always carries the
-`pct rollback` command. On a physical host there is no snapshot — the report says so.
+`pct rollback` command (`qm rollback` for a VM, `guest: vm`). On a physical host there is no snapshot — the report says so.
 
 ### One job at a time
 

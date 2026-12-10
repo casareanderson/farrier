@@ -20,7 +20,7 @@ Hard rules (same as warden's patcher), enforced at apply time, not just printed 
   farrier apply <host> [--yes] [--hash H]  re-plan, check, snapshot, apply, report before/after + rollback
 
 Config: farrier.conf (YAML) or environment. A "host" is an ssh target; optional vmid + node give it
-Proxmox snapshot/rollback.
+Proxmox snapshot/rollback (`guest: lxc`, the default, uses `pct`; `guest: vm` uses `qm`).
 """
 import argparse
 import contextlib
@@ -46,6 +46,7 @@ VMID_RE = re.compile(r"^\d+$")
 SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")   # [user@]host, alias or ipv4
 PIP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 BOOL_KEYS = ("sudo", "hypervisor", "npm", "pip")
+GUEST_TOOLS = {"lxc": "pct", "vm": "qm"}   # Proxmox guest type -> the node CLI that snapshots/rolls it back
 NPM_DIRS = ("find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | xargs -r -n1 dirname | sort -u")
 HYPERVISOR_PROBE = "if command -v pveversion >/dev/null 2>&1 || [ -d /etc/pve ]; then echo __HYPERVISOR__; " \
                    "else echo __PLAIN__; fi"
@@ -109,6 +110,8 @@ def validate_host(h):
         if isinstance(h["vmid"], bool) or not VMID_RE.match(str(h["vmid"])):
             die(f"vmid {h['vmid']!r} must be digits only")
         h["vmid"] = str(h["vmid"])
+    if h.get("guest", "lxc") not in GUEST_TOOLS:
+        die(f"guest {h['guest']!r} must be one of: {', '.join(GUEST_TOOLS)}")
     if h.get("node") is not None and (not isinstance(h["node"], str) or not SSH_TARGET_RE.match(h["node"])):
         die(f"node {h['node']!r} is not [user@]host")
     return h
@@ -225,14 +228,19 @@ def host_lock(h):
         yield
 
 
+def guest_tool(h):
+    return GUEST_TOOLS[h.get("guest", "lxc")]
+
+
 def snapshot(h):
-    """Proxmox snapshot before we change anything, when vmid + node are configured."""
+    """Proxmox snapshot before we change anything, when vmid + node are configured: `pct` for an LXC, `qm` for a
+    VM. A VM snapshot is disk-only (no --vmstate): rollback brings the disks back and the VM boots cold."""
     if not h.get("vmid"):
         return None
     validate_host(h)
     node = h.get("node") or h["ssh"]
     snap = "farrier-" + time.strftime("%Y%m%d%H%M")
-    rc, out = ssh(node, f"pct snapshot {h['vmid']} {snap} --description 'farrier'", timeout=600)
+    rc, out = ssh(node, f"{guest_tool(h)} snapshot {h['vmid']} {snap} --description 'farrier'", timeout=600)
     if rc != 0:
         raise RuntimeError(f"snapshot failed, NOT patching: {out.strip()[-200:]}")
     return snap, node
@@ -259,7 +267,7 @@ def apply(h, approved):
     with host_lock(h):
         s = preflight(h, approved)
         snap = snapshot(h)
-        rb = f"\nrollback: pct rollback {h['vmid']} {snap[0]} on {snap[1]}" if snap else \
+        rb = f"\nrollback: {guest_tool(h)} rollback {h['vmid']} {snap[0]} on {snap[1]}" if snap else \
             "\nrollback: none (no vmid/node, so no snapshot was taken)"
         # no `apt-get update` here: the lists are the ones preflight just planned against
         rc, out = run(h, f"{APT_ENV} apt-get -y {APT_OPTS} full-upgrade", timeout=5400)
