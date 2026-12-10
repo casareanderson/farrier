@@ -10,7 +10,7 @@
 
 ```bash
 ./farrier apply mycontainer --yes
-# patched mycontainer. reboot: not needed. npm skipped; pip updated.
+# patched mycontainer (plan 00a1069a0086a076). reboot: not needed. autoremove done.
 # rollback: pct rollback 101 farrier-202610250930 on pve@192.0.2.1
 ```
 
@@ -32,8 +32,18 @@ hosts:
 ## 4. Nightly patch round in cron
 
 ```cron
-# 03:00 every night: plan, then apply if it's safe (you've reviewed the plan separately)
+# 03:00 every night: apply whatever the plan is at that moment (still refused if it removes a critical package)
 0 3 * * * root /opt/farrier/farrier apply blog --yes >> /var/log/farrier.log 2>&1
+```
+
+Or approve one reviewed plan and let the night run apply exactly that, or nothing:
+
+```bash
+./farrier plan blog            # ... plan hash: 00a1069a0086a076
+```
+
+```cron
+0 3 * * * root /opt/farrier/farrier apply blog --hash 00a1069a0086a076 >> /var/log/farrier.log 2>&1
 ```
 
 ## 5. Sudo on the target

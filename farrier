@@ -2,22 +2,30 @@
 """farrier — owner-approved patching as a standalone CLI.
 
 Detect-only by default: it never changes anything until you approve. `plan` shows a dry-run; `apply` (or `--yes`)
-then snapshots, upgrades, and reports before/after plus the rollback command. It fixes what the scanners find —
-apt, npm, pip, docker — not just apt.
+then re-checks that plan, snapshots, upgrades, and reports before/after plus the rollback command. apt always;
+npm and pip only on hosts that opt in (`npm: true` / `pip: true`).
 
-Hard rules (same as warden's patcher):
-  - A hypervisor is upgraded but NEVER rebooted automatically (one reboot takes every guest down).
-  - A plan that removes a critical package (systemd, openssh-server, sudo, a proxmox kernel meta) is refused.
-  - One job at a time per target.
+Hard rules (same as warden's patcher), enforced at apply time, not just printed by plan:
+  - A hypervisor is upgraded but NEVER rebooted automatically (one reboot takes every guest down). "Hypervisor"
+    means `hypervisor: true` in the config OR a box that looks like Proxmox (`pveversion` / `/etc/pve`) — and if we
+    can't tell, we don't reboot.
+  - A plan that removes a critical package (systemd, openssh-server, sudo, a proxmox kernel meta) is refused —
+    apply re-plans right before it touches anything and refuses again.
+  - You get the plan you approved: apply re-plans and aborts if the package set's hash differs.
+  - One job at a time per target (a local per-host lock).
   - A snapshot is taken first wherever possible, and the rollback command is always in the report.
+  - A config file that exists but can't be read is an error, never "no config".
 
-  farrier plan <host>          dry-run: what would change (apt + npm + pip + docker)
-  farrier apply <host> [--yes] snapshot then apply, report before/after + rollback
+  farrier plan <host>                      dry-run: what would change (apt, + npm/pip when enabled) and its hash
+  farrier apply <host> [--yes] [--hash H]  re-plan, check, snapshot, apply, report before/after + rollback
 
 Config: farrier.conf (YAML) or environment. A "host" is an ssh target; optional vmid + node give it
 Proxmox snapshot/rollback.
 """
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -29,6 +37,14 @@ NEVER_REMOVE = re.compile(r"^(proxmox-ve|pve-manager|pve-kernel|proxmox-kernel-h
                           r"linux-image|grub|libc6|libc-bin)$")
 APT_ENV = "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
 APT_OPTS = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+CONF_PATHS = ("farrier.conf", "~/.config/farrier.conf")
+VMID_RE = re.compile(r"^\d+$")
+SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")   # [user@]host, alias or ipv4
+PIP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+BOOL_KEYS = ("sudo", "hypervisor", "npm", "pip")
+NPM_DIRS = ("find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | xargs -r -n1 dirname | sort -u")
+HYPERVISOR_PROBE = "if command -v pveversion >/dev/null 2>&1 || [ -d /etc/pve ]; then echo __HYPERVISOR__; " \
+                   "else echo __PLAIN__; fi"
 
 
 def ssh(host, cmd, timeout=600):
@@ -41,22 +57,56 @@ def shq(s):
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
+def die(msg):
+    """Config problems end the run — a half-read config is how a Proxmox node gets treated as a normal box."""
+    raise SystemExit(f"farrier: {msg}")
+
+
 def load_host(host):
-    """A host entry from farrier.conf, or a bare ssh string."""
+    """A host entry from farrier.conf, or a bare ssh string. Fails closed: a config file that exists is read or
+    we stop — no silent fallback to "no config" (that used to turn `hypervisor: true` into a reboot)."""
     conf = {}
-    for p in ("farrier.conf", os.path.expanduser("~/.config/farrier.conf")):
-        if os.path.exists(p):
-            try:
-                import yaml  # optional; a plain ssh string works without it
-                conf = yaml.safe_load(open(p)) or {}
-                break
-            except Exception:
-                conf = {}
+    for p in (os.path.expanduser(c) for c in CONF_PATHS):
+        if not os.path.exists(p):
+            continue
+        try:
+            import yaml  # only needed when a config file exists; a plain ssh string works without it
+        except ImportError:
+            die(f"{p} exists but PyYAML is not installed (pip install pyyaml) — refusing to guess the config")
+        try:
+            with open(p) as f:
+                conf = yaml.safe_load(f) or {}
+        except Exception as e:  # noqa: BLE001 — any read/parse error is fatal, with the reason
+            die(f"can't read {p}: {e}")
+        if not isinstance(conf, dict) or not isinstance(conf.get("hosts") or {}, dict):
+            die(f"{p}: expected a mapping with a `hosts:` mapping")
+        break
     h = (conf.get("hosts") or {}).get(host, {})
     if isinstance(h, str):
         h = {"ssh": h}
+    if not isinstance(h, dict):
+        die(f"host {host!r}: entry must be an ssh string or a mapping")
+    h = dict(h)
     h.setdefault("ssh", host)
-    h.setdefault("sudo", False)
+    for k in BOOL_KEYS:
+        h.setdefault(k, False)
+    validate_host(h)
+    return h
+
+
+def validate_host(h):
+    """Everything that ends up in a remote shell or an ssh argv is checked here, before any connection."""
+    for k in BOOL_KEYS:
+        if k in h and not isinstance(h[k], bool):
+            die(f"{k}: must be true or false, got {h[k]!r}")
+    if not isinstance(h.get("ssh"), str) or not SSH_TARGET_RE.match(h["ssh"]):
+        die(f"ssh target {h.get('ssh')!r} is not [user@]host")
+    if h.get("vmid") is not None:
+        if isinstance(h["vmid"], bool) or not VMID_RE.match(str(h["vmid"])):
+            die(f"vmid {h['vmid']!r} must be digits only")
+        h["vmid"] = str(h["vmid"])
+    if h.get("node") is not None and (not isinstance(h["node"], str) or not SSH_TARGET_RE.match(h["node"])):
+        die(f"node {h['node']!r} is not [user@]host")
     return h
 
 
@@ -67,34 +117,59 @@ def run(h, cmd, timeout=600):
     return ssh(h["ssh"], cmd, timeout=timeout)
 
 
+def parse_removals(out):
+    return re.findall(r"^(?:Remv|Purg) (\S+)", out, re.M)
+
+
 def plan_apt(h):
     rc, out = run(h, "apt-get update -qq >/dev/null 2>&1; apt-get -s full-upgrade")
     if rc != 0:
         return [], [], f"apt dry-run failed: {out.strip().splitlines()[-1][:120] if out.strip() else rc}"
     inst = re.findall(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)", out, re.M)
-    remv = re.findall(r"^Remv (\S+)", out, re.M)
+    remv = parse_removals(out)
     return inst, remv, None
 
 
 def plan_npm(h):
-    rc, out = run(h, "cd / && for d in $(find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | "
-                     "xargs -r -n1 dirname | sort -u); do cd \"$d\" && npm outdated --parseable 2>/dev/null | "
+    rc, out = run(h, f"cd / && for d in $({NPM_DIRS}); do cd \"$d\" && npm outdated --parseable 2>/dev/null | "
                      "awk -F: '{print $2\"@\"$4\" (\"$1\")\"}'; done", timeout=300)
     return out.strip().splitlines() if rc == 0 else []
 
 
 def plan_pip(h):
-    rc, out = run(h, "pip list --outdated --format=freeze 2>/dev/null")
+    rc, out = run(h, "pip3 list --outdated --format=freeze 2>/dev/null")
     return out.strip().splitlines() if rc == 0 else []
 
 
-def plan(h):
+def detect_hypervisor(h):
+    """Ask the box itself. Anything but a clean "not Proxmox" answer counts as a hypervisor (no auto-reboot)."""
+    rc, out = run(h, HYPERVISOR_PROBE, timeout=60)
+    return not (rc == 0 and "__PLAIN__" in out and "__HYPERVISOR__" not in out)
+
+
+def plan_hash(inst, remv, npm, pip):
+    """What the owner approves: the exact apt install/remove set (+ npm/pip lists when enabled)."""
+    body = {"inst": sorted([list(t) for t in inst]), "remv": sorted(remv),
+            "npm": sorted(npm) if npm is not None else None, "pip": sorted(pip) if pip is not None else None}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def scan(h):
+    """One read-only pass over the box: apt update + simulate, hypervisor probe, npm/pip if opted in."""
     inst, remv, err = plan_apt(h)
-    if err:
-        return err
-    bad = [p for p in remv if NEVER_REMOVE.match(p)]
-    npm = plan_npm(h)
-    pip = plan_pip(h)
+    s = {"err": err, "inst": inst, "remv": remv,
+         "npm": plan_npm(h) if h.get("npm") and not err else None,
+         "pip": plan_pip(h) if h.get("pip") and not err else None}
+    s["bad"] = [p for p in remv if NEVER_REMOVE.match(p)]
+    s["hypervisor_detected"] = detect_hypervisor(h) if not err else None
+    s["hash"] = plan_hash(inst, remv, s["npm"], s["pip"]) if not err else None
+    return s
+
+
+def render(h, s):
+    if s["err"]:
+        return s["err"]
+    inst, remv, npm, pip, bad = s["inst"], s["remv"], s["npm"], s["pip"], s["bad"]
     lines = [f"plan for {h['ssh']}:"]
     lines.append(f"  apt: {len(inst)} to upgrade/install, {len(remv)} to REMOVE")
     if inst:
@@ -102,22 +177,53 @@ def plan(h):
     if remv:
         lines.append("    removals: " + ", ".join(remv[:12]))
     if npm:
-        lines.append(f"  npm: {len(npm)} outdated")
+        lines.append(f"  npm: {len(npm)} outdated (will run npm update)")
         lines.append("    " + ", ".join(npm[:8]))
     if pip:
-        lines.append(f"  pip: {len(pip)} outdated")
+        lines.append(f"  pip: {len(pip)} outdated (will run pip3 install --upgrade)")
         lines.append("    " + ", ".join(pip[:8]))
+    if npm is None or pip is None:
+        off = [k for k in ("npm", "pip") if s[k] is None]
+        lines.append(f"  {' / '.join(off)}: not managed on this host (opt in with "
+                     + " / ".join(f"`{k}: true`" for k in off) + ")")
+    if h.get("hypervisor") or s["hypervisor_detected"]:
+        why = "configured" if h.get("hypervisor") else "detected on the box (pveversion or /etc/pve)"
+        lines.append(f"  hypervisor: {why} — will NOT auto-reboot")
     if bad:
-        lines.append(f"  \u274c REFUSED: removes {', '.join(bad)} — patch by hand.")
+        lines.append(f"  ❌ REFUSED: removes {', '.join(bad)} — patch by hand.")
     if not inst and not remv and not npm and not pip:
         lines.append("  nothing to do — already up to date.")
+    lines.append(f"  plan hash: {s['hash']}")
     return "\n".join(lines)
+
+
+def plan(h):
+    return render(h, scan(h))
+
+
+def lock_path(h):
+    d = os.environ.get("FARRIER_LOCK_DIR") or os.path.expanduser("~/.cache/farrier")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", h["ssh"]) + ".lock")
+
+
+@contextlib.contextmanager
+def host_lock(h):
+    """One apply per target at a time (the warden patcher.py flock pattern, keyed per host). Local to this
+    machine: two different machines running farrier against one box are not serialised."""
+    with open(lock_path(h), "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError(f"another farrier apply is already running for {h['ssh']} — refused")
+        yield
 
 
 def snapshot(h):
     """Proxmox snapshot before we change anything, when vmid + node are configured."""
     if not h.get("vmid"):
         return None
+    validate_host(h)
     node = h.get("node") or h["ssh"]
     snap = "farrier-" + time.strftime("%Y%m%d%H%M")
     rc, out = ssh(node, f"pct snapshot {h['vmid']} {snap} --description 'farrier'", timeout=600)
@@ -126,52 +232,93 @@ def snapshot(h):
     return snap, node
 
 
-def apply(h):
-    snap = snapshot(h)
-    rc, out = run(h, f"apt-get update -qq && {APT_ENV} apt-get -y {APT_OPTS} full-upgrade && "
-                     f"{APT_ENV} apt-get -y autoremove --purge >/dev/null 2>&1; rc=$?; "
-                     f"[ -f /var/run/reboot-required ] && echo __REBOOT_REQUIRED__; exit $rc", timeout=5400)
-    tail = "\n".join(out.strip().splitlines()[-6:])[-600:]
-    if rc != 0:
-        rb = f"\nrollback: pct rollback {h['vmid']} {snap[0]}" if snap else ""
-        raise RuntimeError(f"apt failed (rc {rc}):\n{tail}{rb}")
-    # npm + pip (best-effort: a failing package manager must never undo the apt result)
-    npm_msg = pip_msg = ""
-    _rc, _ = run(h, "for d in $(find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | "
-                    "xargs -r -n1 dirname | sort -u); do cd \"$d\" && npm update --no-audit --no-fund >/dev/null 2>&1; done",
-                 timeout=900)
-    npm_msg = "npm updated" if _rc == 0 else "npm skipped (none, or error)"
-    _rc2, _ = run(h, "pip3 list --outdated --format=freeze 2>/dev/null | cut -d= -f1 | "
-                     "xargs -r -n1 pip3 install --upgrade 2>&1 >/dev/null", timeout=900)
-    pip_msg = "pip updated" if _rc2 == 0 else "pip skipped (none, or error)"
-    need = "__REBOOT_REQUIRED__" in out
-    hypervisor = h.get("hypervisor") is True
-    if need and hypervisor:
-        reboot = "needed — NOT done automatically (hypervisor). Reboot in a quiet window."
-    elif need:
-        run(h, "nohup sh -c 'sleep 5; systemctl reboot' >/dev/null 2>&1 &", timeout=30)
-        reboot = "issued (back in ~2 min)"
-    else:
-        reboot = "not needed"
-    rb = f"\nrollback: pct rollback {h['vmid']} {snap[0]} on {snap[1]}" if snap else ""
-    return f"patched {h['ssh']}. reboot: {reboot}. {npm_msg}; {pip_msg}.{rb}"
+def preflight(h, approved):
+    """Re-plan right before apply (this is the last `apt-get update`) and refuse on anything unsafe or unapproved.
+    Nothing on the box has been written yet when this raises."""
+    if not approved:
+        raise RuntimeError("no approved plan hash — run `farrier plan` and approve it (YES, --yes or --hash)")
+    s = scan(h)
+    if s["err"]:
+        raise RuntimeError(f"re-plan failed, NOT patching: {s['err']}")
+    if s["bad"]:
+        raise RuntimeError(f"REFUSED: plan removes {', '.join(s['bad'])} — patch by hand. Nothing was changed.")
+    if s["hash"] != approved:
+        raise RuntimeError(f"plan changed since it was approved (approved {approved}, now {s['hash']}) — NOT "
+                           f"patching. Nothing was changed; run `farrier plan` again and review the new plan.")
+    return s
 
 
-def main():
+def apply(h, approved):
+    validate_host(h)
+    with host_lock(h):
+        s = preflight(h, approved)
+        snap = snapshot(h)
+        rb = f"\nrollback: pct rollback {h['vmid']} {snap[0]} on {snap[1]}" if snap else \
+            "\nrollback: none (no vmid/node, so no snapshot was taken)"
+        # no `apt-get update` here: the lists are the ones preflight just planned against
+        rc, out = run(h, f"{APT_ENV} apt-get -y {APT_OPTS} full-upgrade", timeout=5400)
+        if rc != 0:
+            tail = "\n".join(out.strip().splitlines()[-6:])[-600:]
+            raise RuntimeError(f"apt failed (rc {rc}):\n{tail}{rb}")
+        # autoremove isn't in the full-upgrade simulation, so simulate it too and hold it to the same list
+        rc, out = run(h, "apt-get -s autoremove --purge")
+        bad = [p for p in parse_removals(out) if NEVER_REMOVE.match(p)] if rc == 0 else ["(simulation failed)"]
+        if bad:
+            auto_msg = f"autoremove SKIPPED (would remove {', '.join(bad)})"
+        else:
+            rc, out = run(h, f"{APT_ENV} apt-get -y autoremove --purge 2>&1 | tail -n 6", timeout=1800)
+            if rc != 0:
+                raise RuntimeError(f"apt autoremove failed (rc {rc}):\n{out.strip()[-600:]}{rb}")
+            auto_msg = "autoremove done"
+        # npm + pip: opt-in per host, and only what the approved plan listed (best-effort: never undoes apt)
+        msgs = [auto_msg]
+        if h.get("npm") and s["npm"]:
+            _rc, _ = run(h, f"for d in $({NPM_DIRS}); do cd \"$d\" && npm update --no-audit --no-fund "
+                            ">/dev/null 2>&1; done", timeout=900)
+            msgs.append("npm updated" if _rc == 0 else "npm skipped (error)")
+        if h.get("pip") and s["pip"]:
+            names = [n for n in (line.split("==")[0] for line in s["pip"]) if PIP_NAME_RE.match(n)]
+            _rc2, _ = run(h, "pip3 install --upgrade " + " ".join(names) + " >/dev/null 2>&1", timeout=900)
+            msgs.append("pip updated" if _rc2 == 0 else "pip skipped (error)")
+        rc, out = run(h, "[ -f /var/run/reboot-required ] && echo __REBOOT_REQUIRED__; true", timeout=60)
+        need = "__REBOOT_REQUIRED__" in out
+        hypervisor = h.get("hypervisor") is True or s["hypervisor_detected"] or (need and detect_hypervisor(h))
+        if need and hypervisor:
+            reboot = "needed — NOT done automatically (hypervisor). Reboot in a quiet window."
+        elif need:
+            run(h, "nohup sh -c 'sleep 5; systemctl reboot' >/dev/null 2>&1 &", timeout=30)
+            reboot = "issued (back in ~2 min)"
+        else:
+            reboot = "not needed"
+        return f"patched {h['ssh']} (plan {s['hash']}). reboot: {reboot}. {'; '.join(msgs)}.{rb}"
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description="farrier — owner-approved patching (detect-only until you approve)")
     ap.add_argument("cmd", choices=["plan", "apply"])
     ap.add_argument("host")
-    ap.add_argument("--yes", action="store_true")
-    a = ap.parse_args()
+    ap.add_argument("--yes", action="store_true", help="approve the plan computed now, without the YES prompt")
+    ap.add_argument("--hash", help="approve exactly this plan hash (from an earlier `farrier plan`)")
+    a = ap.parse_args(argv)
     h = load_host(a.host)
-    if a.cmd == "plan":
-        print(plan(h)); return 0
-    if not a.yes:
-        print(plan(h))
-        print()
-        if input("Apply this? type YES to continue: ") != "YES":
-            print("not applied."); return 1
-    print(apply(h)); return 0
+    try:
+        if a.cmd == "plan":
+            print(plan(h)); return 0
+        if a.hash:
+            approved = a.hash
+        else:
+            s = scan(h)
+            print(render(h, s))
+            if s["err"] or s["bad"]:
+                print("not applied."); return 1
+            if not a.yes:
+                print()
+                if input("Apply this? type YES to continue: ") != "YES":
+                    print("not applied."); return 1
+            approved = s["hash"]
+        print(apply(h, approved)); return 0
+    except RuntimeError as e:
+        print(f"farrier: {e}", file=sys.stderr); return 1
 
 
 if __name__ == "__main__":
