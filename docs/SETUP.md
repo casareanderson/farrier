@@ -40,3 +40,5 @@ hosts:
     ssh: root@192.0.2.1
     hypervisor: true
 ```
+
+Apply requires PyYAML, a readable config, and a host entry. Bare SSH targets remain available for planning. The plan uses the current package indexes. Apply refreshes the indexes, checks the resulting plan, then takes the configured snapshot. A `pveversion` check also holds automatic reboot if an entry omits the hypervisor flag. Use the same invoking account and SSH hostname for scheduled and interactive runs so they share the host lock.

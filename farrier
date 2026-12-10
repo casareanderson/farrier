@@ -18,15 +18,22 @@ Config: farrier.conf (YAML) or environment. A "host" is an ssh target; optional 
 Proxmox snapshot/rollback.
 """
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
-NEVER_REMOVE = re.compile(r"^(proxmox-ve|pve-manager|pve-kernel|proxmox-kernel-helper|systemd|openssh-server|sudo|"
-                          r"linux-image|grub|libc6|libc-bin)$")
+# Shared by the simulation and the dpkg transaction hook (POSIX extended regex).
+PROTECTED = (r"^(proxmox-ve|pve-manager|systemd|openssh-server|sudo|libc6|libc-bin|"
+             r"(pve-kernel|proxmox-kernel|proxmox-default-kernel|linux-image|grub)(-.*)?)(:.*)?$")
+NEVER_REMOVE = re.compile(PROTECTED)
+APT_ACTION = "full-upgrade --autoremove --purge"
 APT_ENV = "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
 APT_OPTS = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 
@@ -41,23 +48,62 @@ def shq(s):
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
-def load_host(host):
-    """A host entry from farrier.conf, or a bare ssh string."""
-    conf = {}
-    for p in ("farrier.conf", os.path.expanduser("~/.config/farrier.conf")):
-        if os.path.exists(p):
-            try:
-                import yaml  # optional; a plain ssh string works without it
-                conf = yaml.safe_load(open(p)) or {}
-                break
-            except Exception:
-                conf = {}
-    h = (conf.get("hosts") or {}).get(host, {})
-    if isinstance(h, str):
-        h = {"ssh": h}
-    h.setdefault("ssh", host)
-    h.setdefault("sudo", False)
-    return h
+def load_host(host, require_config=False):
+    """A missing config allows a bare dry-run target. Apply requires a readable config."""
+    for path in (Path("farrier.conf"), Path.home() / ".config/farrier.conf"):
+        try:
+            config_file = path.open()
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise RuntimeError(f"broken config symlink: {path}") from None
+            continue
+        with config_file:
+            import yaml
+            conf = yaml.safe_load(config_file)
+        if not isinstance(conf, dict) or not isinstance(conf.get("hosts"), dict):
+            raise ValueError(f"invalid hosts mapping in {path}")
+        if require_config and host not in conf["hosts"]:
+            raise ValueError(f"apply requires a configured host: {host}")
+        h = conf["hosts"].get(host, host)
+        if isinstance(h, str):
+            h = {"ssh": h}
+        if not isinstance(h, dict):
+            raise ValueError(f"invalid host entry: {host}")
+        h.setdefault("ssh", host)
+        if not isinstance(h["ssh"], str) or not h["ssh"] or h["ssh"].startswith("-"):
+            raise ValueError("invalid ssh target")
+        for field in ("sudo", "hypervisor"):
+            if field in h and not isinstance(h[field], bool):
+                raise ValueError(f"{field} must be a boolean")
+        return h
+    if require_config:
+        raise RuntimeError("apply requires a readable farrier.conf")
+    return {"ssh": host, "sudo": False}
+
+
+@contextmanager
+def host_lock(target):
+    directory = Path.home() / ".cache/farrier/locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    host = target.rsplit("@", 1)[-1].lower()
+    with (directory / hashlib.sha256(host.encode()).hexdigest()).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"apply already running for {target}") from None
+        yield
+
+
+def transaction_guard():
+    # APT hook protocol v2 describes the actual transaction, including removals.
+    script = ('NR == 1 { if ($0 != "VERSION 2") bad=1; next } '
+              '!actions { if ($0 == "") actions=1; next } '
+              'NF != 5 { bad=1 } '
+              f'$5 == "**REMOVE**" && $1 ~ /{PROTECTED}/ '
+              '{ print "farrier: refused removal of " $1 > "/dev/stderr"; bad=1 } '
+              'END { exit (bad || !actions) }')
+    cmd = "/usr/bin/awk " + shq(script)
+    return "-o DPkg::Tools::Options::/usr/bin/awk::Version=2 -o " + shq("DPkg::Pre-Install-Pkgs::=" + cmd)
 
 
 def run(h, cmd, timeout=600):
@@ -68,11 +114,11 @@ def run(h, cmd, timeout=600):
 
 
 def plan_apt(h):
-    rc, out = run(h, "apt-get update -qq >/dev/null 2>&1; apt-get -s full-upgrade")
+    rc, out = run(h, f"LC_ALL=C apt-get -s {APT_ACTION}")
     if rc != 0:
         return [], [], f"apt dry-run failed: {out.strip().splitlines()[-1][:120] if out.strip() else rc}"
     inst = re.findall(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)", out, re.M)
-    remv = re.findall(r"^Remv (\S+)", out, re.M)
+    remv = re.findall(r"^(?:Remv|Purg) (\S+)", out, re.M)
     return inst, remv, None
 
 
@@ -127,9 +173,22 @@ def snapshot(h):
 
 
 def apply(h):
+    with host_lock(h["ssh"]):
+        return _apply_locked(h)
+
+
+def _apply_locked(h):
+    rc, _ = run(h, "apt-get update -qq")
+    if rc:
+        raise RuntimeError("apt index refresh failed")
+    _, removed, error = plan_apt(h)
+    if error:
+        raise RuntimeError(error)
+    protected = [name for name in removed if NEVER_REMOVE.match(name)]
+    if protected:
+        raise RuntimeError(f"refused critical removals: {', '.join(protected)}")
     snap = snapshot(h)
-    rc, out = run(h, f"apt-get update -qq && {APT_ENV} apt-get -y {APT_OPTS} full-upgrade && "
-                     f"{APT_ENV} apt-get -y autoremove --purge >/dev/null 2>&1; rc=$?; "
+    rc, out = run(h, f"{APT_ENV} apt-get -y {APT_OPTS} {transaction_guard()} {APT_ACTION}; rc=$?; "
                      f"[ -f /var/run/reboot-required ] && echo __REBOOT_REQUIRED__; exit $rc", timeout=5400)
     tail = "\n".join(out.strip().splitlines()[-6:])[-600:]
     if rc != 0:
@@ -146,8 +205,13 @@ def apply(h):
     pip_msg = "pip updated" if _rc2 == 0 else "pip skipped (none, or error)"
     need = "__REBOOT_REQUIRED__" in out
     hypervisor = h.get("hypervisor") is True
+    if need and not hypervisor:
+        rc, kind = run(h, "if command -v pveversion >/dev/null 2>&1 || [ -x /usr/bin/pveversion ]; "
+                          "then echo pve; else echo guest; fi")
+        # An inconclusive probe must not authorize a reboot.
+        hypervisor = rc != 0 or kind.strip() != "guest"
     if need and hypervisor:
-        reboot = "needed — NOT done automatically (hypervisor). Reboot in a quiet window."
+        reboot = "needed — held (hypervisor or inconclusive host probe). Reboot in a quiet window."
     elif need:
         run(h, "nohup sh -c 'sleep 5; systemctl reboot' >/dev/null 2>&1 &", timeout=30)
         reboot = "issued (back in ~2 min)"
@@ -163,7 +227,7 @@ def main():
     ap.add_argument("host")
     ap.add_argument("--yes", action="store_true")
     a = ap.parse_args()
-    h = load_host(a.host)
+    h = load_host(a.host, require_config=a.cmd == "apply")
     if a.cmd == "plan":
         print(plan(h)); return 0
     if not a.yes:

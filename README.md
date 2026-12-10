@@ -25,12 +25,12 @@ It never changes anything until you approve. `farrier` is the patcher extracted 
 
 ## Quick start
 
-Prerequisites: Python 3 (any modern version), an `ssh` client, and SSH key access to the boxes you patch. PyYAML is optional — a plain ssh string works without it.
+Prerequisites: Python 3 (any modern version), an `ssh` client, and SSH key access to the boxes you patch. Apply requires PyYAML and a configured host. A bare SSH dry run works without either.
 
 ```bash
 git clone https://github.com/casareanderson/farrier.git
 cd farrier
-pip install pyyaml   # optional: only needed for named hosts in farrier.conf
+pip install pyyaml   # required for apply and named hosts
 ./farrier -h
 ```
 
