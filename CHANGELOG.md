@@ -6,7 +6,8 @@ Security fixes: the hard rules in [docs/SAFETY.md](docs/SAFETY.md) were partly o
 enforced by `apply`.
 
 - Protected packages now include versioned kernel and bootloader names (`linux-image-6.1.0-28-amd64`,
-  `proxmox-kernel-6.8.12-4-pve`, `grub-efi-amd64`); before, only the bare names matched.
+  `proxmox-kernel-6.8.12-4-pve`, `grub-efi-amd64`), `proxmox-default-kernel`, and names with an architecture
+  qualifier (`libc6:amd64`); before, only the bare names matched.
 - **`NEVER_REMOVE` enforced in `apply`.** `apply` re-plans right before it changes anything (before the snapshot) and
   refuses if a removal matches. `--yes` / `YES` can't override it. `autoremove --purge` is simulated after the
   upgrade and skipped if it would remove a protected package. `main` no longer prompts for a REFUSED plan.
@@ -19,7 +20,8 @@ enforced by `apply`.
 - **Hypervisor detected on the box.** `plan` and `apply` probe for `pveversion` / `/etc/pve`; a detected Proxmox box
   (or a failed probe) is never auto-rebooted, whatever the config says.
 - **Per-host lock.** A second `apply` for the same target is refused (`fcntl` lock in `~/.cache/farrier/` or
-  `$FARRIER_LOCK_DIR`; local to one machine).
+  `$FARRIER_LOCK_DIR`; local to one machine). The lock is keyed on the host part, so `root@box` and `admin@box`
+  share it; two different ssh aliases for one box do not.
 - **npm/pip opt-in.** New per-host `npm: true` / `pip: true` (default off). When on, they are scanned, shown in the
   plan and covered by the hash; pip upgrades only the packages the plan listed. The pip scan now uses `pip3`, the
   same interpreter `apply` upgrades with.

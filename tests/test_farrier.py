@@ -248,6 +248,15 @@ def test_concurrent_apply_refused(f, monkeypatch):
     assert fake.calls == []
 
 
+def test_lock_ignores_ssh_user(f, monkeypatch):
+    fake = FakeSSH()
+    monkeypatch.setattr(f, "ssh", fake)
+    with f.host_lock(host(ssh="root@192.0.2.20")):
+        with pytest.raises(RuntimeError, match="already running"):
+            f.apply(host(ssh="admin@192.0.2.20"), approved="abc")
+    assert fake.calls == []
+
+
 def test_lock_released_after_apply(f, monkeypatch):
     monkeypatch.setattr(f, "ssh", FakeSSH())
     h = host()
@@ -297,7 +306,7 @@ def test_bad_vmid_rejected(f, monkeypatch, vmid):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("node", ["pve;id", "-oProxyCommand=x", "pve host", "pve@$(id)"])
+@pytest.mark.parametrize("node", ["pve;id", "-oProxyCommand=x", "pve host", "pve@$(id)", "-Fx@pve"])
 def test_bad_node_rejected(f, node):
     with pytest.raises(SystemExit, match="node"):
         f.validate_host(host(vmid="101", node=node))
@@ -328,7 +337,8 @@ def test_failed_apt_prints_matching_rollback(f, monkeypatch):
 def test_never_remove_covers_versioned_kernels():
     nr = load().NEVER_REMOVE
     for pkg in ("linux-image-6.1.0-28-amd64", "proxmox-kernel-6.8.12-4-pve", "pve-kernel-5.15", "grub-efi-amd64",
-                "grub-pc", "linux-image", "systemd", "openssh-server", "libc6", "proxmox-ve"):
+                "grub-pc", "linux-image", "systemd", "openssh-server", "libc6", "proxmox-ve", "libc6:amd64",
+                "systemd:amd64", "proxmox-default-kernel", "linux-image-6.1.0-28-amd64:amd64"):
         assert nr.match(pkg), pkg
-    for pkg in ("systemd-timesyncd", "sudo-ldap", "linux-headers-6.1.0-28-amd64", "libc6-dev", "nginx"):
+    for pkg in ("systemd-timesyncd", "sudo-ldap", "linux-headers-6.1.0-28-amd64", "libc6-dev", "nginx", "libc6-dev:amd64"):
         assert not nr.match(pkg), pkg

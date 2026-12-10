@@ -35,13 +35,15 @@ import time
 
 # Kernel and bootloader packages carry versions in their names (linux-image-6.1.0-28-amd64,
 # proxmox-kernel-6.8.12-4-pve, grub-efi-amd64), so those families match any suffix; the rest are exact names.
+# apt may print an architecture qualifier (libc6:amd64), which is allowed on every name.
 NEVER_REMOVE = re.compile(r"^(proxmox-ve|pve-manager|proxmox-kernel-helper|systemd|openssh-server|sudo|libc6|libc-bin"
-                          r"|(?:pve-kernel|proxmox-kernel|linux-image|grub)(?:-[A-Za-z0-9.+~-]+)?)$")
+                          r"|(?:pve-kernel|proxmox-kernel|proxmox-default-kernel|linux-image|grub)"
+                          r"(?:-[A-Za-z0-9.+~-]+)?)(?::[a-z0-9-]+)?$")
 APT_ENV = "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
 APT_OPTS = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 CONF_PATHS = ("farrier.conf", "~/.config/farrier.conf")
 VMID_RE = re.compile(r"^\d+$")
-SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")   # [user@]host, alias or ipv4
+SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")   # [user@]host, alias or ipv4
 PIP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 BOOL_KEYS = ("sudo", "hypervisor", "npm", "pip")
 NPM_DIRS = ("find /srv /opt /var/www -maxdepth 3 -name package.json 2>/dev/null | xargs -r -n1 dirname | sort -u")
@@ -206,7 +208,9 @@ def plan(h):
 def lock_path(h):
     d = os.environ.get("FARRIER_LOCK_DIR") or os.path.expanduser("~/.cache/farrier")
     os.makedirs(d, exist_ok=True)
-    return os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", h["ssh"]) + ".lock")
+    # keyed on the host part only, so root@box and admin@box share one lock
+    target = h["ssh"].rsplit("@", 1)[-1].lower()
+    return os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", target) + ".lock")
 
 
 @contextlib.contextmanager
