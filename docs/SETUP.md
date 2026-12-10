@@ -32,7 +32,8 @@ hosts:
 
 ## Hypervisor safety
 
-Set `hypervisor: true` on a Proxmox node so `farrier` never auto-reboots it:
+`farrier` never auto-reboots a box it detects as Proxmox (`pveversion` or `/etc/pve`). Set `hypervisor: true` as
+well, and on any other kind of hypervisor:
 
 ```yaml
 hosts:
@@ -40,3 +41,20 @@ hosts:
     ssh: root@192.0.2.1
     hypervisor: true
 ```
+
+## npm and pip (opt-in)
+
+apt is always managed. npm and pip are only scanned, planned and upgraded on hosts that ask for it:
+
+```yaml
+hosts:
+  web:
+    ssh: root@192.0.2.20
+    npm: true    # npm update in every package.json dir under /srv, /opt, /var/www (depth 3)
+    pip: true    # pip3 install --upgrade of the outdated packages the plan listed
+```
+
+## Config errors
+
+If a config file exists, it must parse (and PyYAML must be installed): otherwise `farrier` exits with an error rather
+than guessing. With no config file at all, a bare ssh target works without PyYAML.

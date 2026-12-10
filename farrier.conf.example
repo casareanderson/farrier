@@ -3,7 +3,9 @@ hosts:
   myserver:
     ssh: root@192.0.2.10
     sudo: false
-    hypervisor: false
+    hypervisor: false     # a Proxmox box is also detected on its own (pveversion / /etc/pve)
+    npm: false            # opt in: npm update in /srv, /opt, /var/www projects
+    pip: false            # opt in: pip3 install --upgrade of the outdated packages the plan lists
   mycontainer:
     ssh: root@192.0.2.11
     vmid: "101"
