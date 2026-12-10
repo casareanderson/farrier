@@ -26,6 +26,11 @@ Conf sqlite3 (3.40.1-2+deb12u1 Debian-Security:12/stable-security [amd64])
 """
 APT_SIM_DRIFT = APT_SIM + "Inst openssl [3.0.11-1] (3.0.15-1 Debian-Security:12/stable-security [amd64])\n"
 APT_SIM_BAD = APT_SIM + "Remv openssh-server [1:9.2p1-2]\nRemv systemd [252.30-1]\n"
+# Captured from pip 24.0 (Python 3.13), 2026-12-10: `pip list --outdated --format=freeze` is rejected, json works.
+PIP24_FREEZE_ERR = "ERROR: List format 'freeze' cannot be used with the --outdated option.\n"
+PIP24_JSON = ('[{"name": "pip", "version": "24.0", "latest_version": "26.3.1", "latest_filetype": "wheel"}, '
+              '{"name": "requests", "version": "2.31.0", "latest_version": "2.34.2", "latest_filetype": "wheel"}]\n')
+PIP_ONE = '[{"name": "requests", "version": "2.31.0", "latest_version": "2.34.2", "latest_filetype": "wheel"}]\n'
 WRITE_MARKERS = ("pct snapshot", "apt-get -y", "npm update", "pip3 install", "systemctl reboot")
 
 
@@ -52,6 +57,10 @@ class FakeSSH:
         if "npm outdated" in cmd:
             return 0, self.npm_out
         if "pip3 list --outdated" in cmd:
+            if "--format=freeze" in cmd:   # what pip >= 22.3 does with this combination
+                return 1, PIP24_FREEZE_ERR
+            if callable(self.pip_out):
+                return self.pip_out(cmd)
             return 0, self.pip_out
         if "pct snapshot" in cmd:
             return 0, ""
@@ -268,7 +277,7 @@ def test_lock_released_after_apply(f, monkeypatch):
 # --- npm / pip opt-in -------------------------------------------------------------------------------------------
 
 def test_npm_pip_not_run_unless_enabled(f, monkeypatch):
-    fake = FakeSSH(npm_out="lodash@4.17.21@lodash@4.17.21 (/srv/app)\n", pip_out="requests==2.31.0\n")
+    fake = FakeSSH(npm_out="lodash@4.17.21@lodash@4.17.21 (/srv/app)\n", pip_out=PIP_ONE)
     monkeypatch.setattr(f, "ssh", fake)
     h = host()
     text = f.plan(h)
@@ -279,7 +288,7 @@ def test_npm_pip_not_run_unless_enabled(f, monkeypatch):
 
 
 def test_npm_pip_planned_and_run_when_enabled(f, monkeypatch):
-    fake = FakeSSH(npm_out="lodash@4.17.21@lodash@4.17.21 (/srv/app)\n", pip_out="requests==2.31.0\n")
+    fake = FakeSSH(npm_out="lodash@4.17.21@lodash@4.17.21 (/srv/app)\n", pip_out=PIP_ONE)
     monkeypatch.setattr(f, "ssh", fake)
     h = host(npm=True, pip=True)
     text = f.plan(h)
@@ -291,8 +300,45 @@ def test_npm_pip_planned_and_run_when_enabled(f, monkeypatch):
 
 
 def test_enabling_pip_changes_the_hash(f, monkeypatch):
-    monkeypatch.setattr(f, "ssh", FakeSSH(pip_out="requests==2.31.0\n"))
+    monkeypatch.setattr(f, "ssh", FakeSSH(pip_out=PIP_ONE))
     assert f.scan(host())["hash"] != f.scan(host(pip=True))["hash"]
+
+
+def test_pip_scan_parses_pip24_json(f, monkeypatch):
+    fake = FakeSSH(pip_out=PIP24_JSON + "Warning: Permanently added '192.0.2.10' (ED25519) to the list of known hosts.\n")
+    monkeypatch.setattr(f, "ssh", fake)
+    s = f.scan(host(pip=True))
+    assert s["err"] is None
+    assert s["pip"] == ["pip==24.0 -> 26.3.1", "requests==2.31.0 -> 2.34.2"]
+    assert not any("--format=freeze" in c for c in fake.cmds())
+    assert "pip: 2 outdated" in f.render(host(pip=True), s)
+
+
+def test_pip_scan_nothing_outdated(f, monkeypatch):
+    monkeypatch.setattr(f, "ssh", FakeSSH(pip_out="[]\n"))
+    s = f.scan(host(pip=True))
+    assert s["err"] is None and s["pip"] == []
+
+
+@pytest.mark.parametrize("answer", [(1, PIP24_FREEZE_ERR), (127, "sh: 1: pip3: not found\n"), (0, "garbage\n"),
+                                    (0, '{"name": "x"}\n'), (0, '[1, 2]\n')])
+def test_failed_pip_scan_is_an_error_not_empty(f, monkeypatch, answer):
+    fake = FakeSSH(pip_out=lambda _cmd: answer)
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(pip=True)
+    s = f.scan(h)
+    assert s["err"] and "pip scan failed" in s["err"] and s["hash"] is None
+    with pytest.raises(RuntimeError, match="pip scan failed"):
+        f.apply(h, approved="abc")
+    assert fake.writes() == []
+
+
+def test_apply_upgrades_exactly_the_json_listed_names(f, monkeypatch):
+    fake = FakeSSH(pip_out=PIP24_JSON)
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(pip=True)
+    f.apply(h, approved=f.scan(h)["hash"])
+    assert "pip3 install --upgrade pip requests >/dev/null 2>&1" in fake.cmds()
 
 
 # --- validation -------------------------------------------------------------------------------------------------

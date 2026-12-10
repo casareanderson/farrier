@@ -141,8 +141,20 @@ def plan_npm(h):
 
 
 def plan_pip(h):
-    rc, out = run(h, "pip3 list --outdated --format=freeze 2>/dev/null")
-    return out.strip().splitlines() if rc == 0 else []
+    """Outdated global pip packages as `name==installed -> latest`, or (None, reason) when the scan fails.
+    `--format=json`: pip >= 22.3 rejects `--outdated --format=freeze`, which used to look like "nothing outdated"."""
+    rc, out = run(h, "pip3 list --outdated --format=json 2>/dev/null")
+    if rc != 0:
+        return None, f"pip scan failed (rc {rc})"
+    # ssh's own stderr is appended to the output, so take the JSON line, not the whole text
+    line = next((ln for ln in out.splitlines() if ln.lstrip().startswith("[")), None)
+    try:
+        rows = json.loads(line) if line is not None else None
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and "name" in r for r in rows):
+        return None, "pip scan failed (output is not pip's JSON list)"
+    return [f"{r['name']}=={r.get('version', '?')} -> {r.get('latest_version', '?')}" for r in rows], None
 
 
 def detect_hypervisor(h):
@@ -161,9 +173,12 @@ def plan_hash(inst, remv, npm, pip):
 def scan(h):
     """One read-only pass over the box: apt update + simulate, hypervisor probe, npm/pip if opted in."""
     inst, remv, err = plan_apt(h)
+    pip = None
+    if h.get("pip") and not err:
+        pip, err = plan_pip(h)   # a failed pip scan is an error, never an empty list
     s = {"err": err, "inst": inst, "remv": remv,
          "npm": plan_npm(h) if h.get("npm") and not err else None,
-         "pip": plan_pip(h) if h.get("pip") and not err else None}
+         "pip": pip}
     s["bad"] = [p for p in remv if NEVER_REMOVE.match(p)]
     s["hypervisor_detected"] = detect_hypervisor(h) if not err else None
     s["hash"] = plan_hash(inst, remv, s["npm"], s["pip"]) if not err else None
