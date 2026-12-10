@@ -30,6 +30,18 @@ hosts:
 `farrier` runs `pct snapshot <vmid> farrier-<timestamp>` on the node first; if the upgrade fails it reports
 `pct rollback <vmid> <snapshot>`.
 
+For a VM, add `guest: vm`: the snapshot and rollback use `qm` instead of `pct`. The VM snapshot is disk-only (no
+RAM state), so a rollback boots the VM cold.
+
+```yaml
+hosts:
+  vmbox:
+    ssh: root@192.0.2.12
+    vmid: "200"
+    node: pve@192.0.2.1
+    guest: vm             # lxc (default) or vm
+```
+
 ## Hypervisor safety
 
 `farrier` never auto-reboots a box it detects as Proxmox (`pveversion` or `/etc/pve`). Set `hypervisor: true` as

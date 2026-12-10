@@ -26,19 +26,20 @@ Conf sqlite3 (3.40.1-2+deb12u1 Debian-Security:12/stable-security [amd64])
 """
 APT_SIM_DRIFT = APT_SIM + "Inst openssl [3.0.11-1] (3.0.15-1 Debian-Security:12/stable-security [amd64])\n"
 APT_SIM_BAD = APT_SIM + "Remv openssh-server [1:9.2p1-2]\nRemv systemd [252.30-1]\n"
-WRITE_MARKERS = ("pct snapshot", "apt-get -y", "npm update", "pip3 install", "systemctl reboot")
+WRITE_MARKERS = ("pct snapshot", "qm snapshot", "apt-get -y", "npm update", "pip3 install", "systemctl reboot")
 
 
 class FakeSSH:
     """Records every (host, cmd) and answers by matching the command text."""
 
     def __init__(self, apt=APT_SIM, apt_later=None, hypervisor=False, reboot_required=False, apt_rc=0,
-                 npm_out="", pip_out=""):
+                 npm_out="", pip_out="", snap_rc=0):
         self.calls = []
         self.apt, self.apt_later = apt, apt_later
         self.hypervisor, self.reboot_required, self.apt_rc = hypervisor, reboot_required, apt_rc
         self.npm_out, self.pip_out = npm_out, pip_out
         self.sims = 0
+        self.snap_rc = snap_rc
 
     def __call__(self, host, cmd, timeout=600):
         self.calls.append((host, cmd))
@@ -53,8 +54,8 @@ class FakeSSH:
             return 0, self.npm_out
         if "pip3 list --outdated" in cmd:
             return 0, self.pip_out
-        if "pct snapshot" in cmd:
-            return 0, ""
+        if "pct snapshot" in cmd or "qm snapshot" in cmd:
+            return self.snap_rc, "snapshot failed: no such guest\n" if self.snap_rc else ""
         if "full-upgrade" in cmd:
             return self.apt_rc, "E: Sub-process /usr/bin/dpkg returned an error code (1)\n" if self.apt_rc else "ok\n"
         if "reboot-required" in cmd:
@@ -342,3 +343,70 @@ def test_never_remove_covers_versioned_kernels():
         assert nr.match(pkg), pkg
     for pkg in ("systemd-timesyncd", "sudo-ldap", "linux-headers-6.1.0-28-amd64", "libc6-dev", "nginx", "libc6-dev:amd64"):
         assert not nr.match(pkg), pkg
+
+
+# --- VM (qm) snapshots ------------------------------------------------------------------------------------------
+
+def test_vm_guest_snapshots_with_qm_on_the_node(f, monkeypatch):
+    fake = FakeSSH()
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(vmid="200", node="pve@192.0.2.1", guest="vm")
+    out = f.apply(h, approved=f.scan(h)["hash"])
+    snaps = [(h_, c) for h_, c in fake.calls if "snapshot" in c]
+    assert len(snaps) == 1
+    node, cmd = snaps[0]
+    assert node == "pve@192.0.2.1" and re.match(r"^qm snapshot 200 farrier-\d{12} --description 'farrier'$", cmd)
+    assert not any("pct " in c for c in fake.cmds())
+    snap = cmd.split()[3]
+    assert f"rollback: qm rollback 200 {snap} on pve@192.0.2.1" in out
+    # the snapshot comes before the first write to the guest
+    i_snap = fake.cmds().index(cmd)
+    i_apt = next(i for i, c in enumerate(fake.cmds()) if "apt-get -y" in c)
+    assert i_snap < i_apt
+
+
+def test_lxc_is_still_the_default(f, monkeypatch):
+    fake = FakeSSH()
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(vmid="101", node="pve@192.0.2.1")
+    out = f.apply(h, approved=f.scan(h)["hash"])
+    assert any(c.startswith("pct snapshot 101 ") for c in fake.cmds())
+    assert not any("qm " in c for c in fake.cmds())
+    assert "rollback: pct rollback 101 " in out
+
+
+def test_failed_vm_snapshot_stops_before_patching(f, monkeypatch):
+    fake = FakeSSH(snap_rc=2)
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(vmid="200", node="pve@192.0.2.1", guest="vm")
+    with pytest.raises(RuntimeError, match="snapshot failed, NOT patching"):
+        f.apply(h, approved=f.scan(h)["hash"])
+    assert [c for c in fake.writes() if "snapshot" not in c] == []
+
+
+def test_failed_apt_on_vm_prints_qm_rollback(f, monkeypatch):
+    fake = FakeSSH(apt_rc=100)
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(vmid="200", node="pve@192.0.2.1", guest="vm")
+    with pytest.raises(RuntimeError) as e:
+        f.apply(h, approved=f.scan(h)["hash"])
+    snap = next(re.search(r"qm snapshot 200 (\S+)", c).group(1) for c in fake.cmds() if "qm snapshot" in c)
+    assert f"rollback: qm rollback 200 {snap} on pve@192.0.2.1" in str(e.value)
+
+
+@pytest.mark.parametrize("guest", ["qemu", "VM", "", None, "vm; id", True])
+def test_bad_guest_rejected_before_any_connection(f, monkeypatch, guest):
+    fake = FakeSSH()
+    monkeypatch.setattr(f, "ssh", fake)
+    with pytest.raises(SystemExit, match="guest"):
+        f.apply(host(vmid="200", node="pve@192.0.2.1", guest=guest), approved="abc")
+    assert fake.calls == []
+
+
+def test_guest_vm_from_config(f):
+    open("farrier.conf", "w").write("hosts:\n  vm:\n    ssh: root@192.0.2.12\n    vmid: 200\n"
+                                    "    node: pve@192.0.2.1\n    guest: vm\n"
+                                    "  bad:\n    ssh: root@192.0.2.13\n    vmid: 201\n    guest: kvm\n")
+    assert f.load_host("vm")["guest"] == "vm"
+    with pytest.raises(SystemExit, match="guest"):
+        f.load_host("bad")

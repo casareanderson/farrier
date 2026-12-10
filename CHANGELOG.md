@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — VM snapshots
+
+- **VM snapshots with `qm`.** New per-host `guest: lxc | vm` (default `lxc`). With `guest: vm`, `apply` snapshots with
+  `qm snapshot <vmid> farrier-<timestamp>` on the node, and the report and the `apt failed` hint carry
+  `qm rollback`. Before, every guest got `pct snapshot`, which fails on a VM (so `apply` stopped before patching).
+  The VM snapshot is disk-only (no `--vmstate`).
+- `guest` is validated with the other keys: anything but `lxc` or `vm` is an error before any connection.
+- Tests: `qm` snapshot target and order, rollback hint, failed snapshot stops the run, bad `guest` values.
+
 ## Unreleased — safety enforced at apply
 
 Security fixes: the hard rules in [docs/SAFETY.md](docs/SAFETY.md) were partly only printed by `plan`. They are now

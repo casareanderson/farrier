@@ -10,3 +10,8 @@ hosts:
     ssh: root@192.0.2.11
     vmid: "101"
     node: pve@192.0.2.1
+  myvm:
+    ssh: root@192.0.2.12
+    vmid: "200"
+    node: pve@192.0.2.1
+    guest: vm             # snapshot/rollback with qm (default lxc = pct)

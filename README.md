@@ -15,7 +15,7 @@ It never changes anything until you approve. `farrier` is the patcher extracted 
 - Refuses to remove critical packages, at apply time too: a plan that removes `systemd`, `openssh-server`, `sudo`, `grub`, `libc6`, `linux-image` or a `proxmox-*`/`pve-*` meta package is REFUSED in `plan` and again in `apply`, before the snapshot or any write (`NEVER_REMOVE`). `autoremove` is simulated and skipped if it would remove one of them.
 - One apply per target at a time: a per-host `fcntl` lock (`host_lock`).
 - Fails closed on config: a `farrier.conf` that exists but can't be parsed (or PyYAML is missing, or `hypervisor: ture`) stops the run; `vmid`, `node` and `ssh` are validated before they reach a shell (`load_host`, `validate_host`).
-- Snapshots before applying: with `vmid` + `node` set, `apply` runs `pct snapshot <vmid> farrier-<timestamp>` first, and the report always carries the matching `pct rollback` command (`snapshot`, `apply`).
+- Snapshots before applying: with `vmid` + `node` set, `apply` runs `pct snapshot <vmid> farrier-<timestamp>` first (`qm snapshot` for a VM with `guest: vm`), and the report always carries the matching `pct rollback` / `qm rollback` command (`snapshot`, `apply`).
 - Upgrades apt non-interactively and keeps your conffiles: `DEBIAN_FRONTEND=noninteractive` with `--force-confdef --force-confold`, then `autoremove --purge`.
 - Handles the reboot itself: when `/var/run/reboot-required` appears it schedules `sleep 5; systemctl reboot` — but never on a host marked `hypervisor: true` or one that looks like Proxmox on the box itself (`pveversion` / `/etc/pve`; if the probe fails, no reboot), where it only warns (`detect_hypervisor`).
 - Treats npm and pip as opt-in and best-effort: apt is the contract. When enabled, a failing `npm update` or `pip3 install --upgrade` is reported in the result line, not fatal (`apply`).
@@ -73,13 +73,14 @@ npm and pip lines appear only on hosts that opt in, and only when those scans fi
 |---|---|---|
 | `ssh` | the host argument | SSH target, e.g. `root@192.0.2.10` |
 | `sudo` | `false` | wrap each remote command in `sudo sh -c` |
-| `vmid` | — | Proxmox container ID; enables snapshot + rollback |
-| `node` | the `ssh` target | the Proxmox node that hosts the container |
+| `vmid` | — | Proxmox guest ID; enables snapshot + rollback |
+| `guest` | `lxc` | `lxc` snapshots with `pct`, `vm` with `qm` |
+| `node` | the `ssh` target | the Proxmox node that hosts the guest |
 | `hypervisor` | `false` | `true` = upgrade the box but never auto-reboot it (a Proxmox box is also detected on its own) |
 | `npm` | `false` | `true` = scan, plan and `npm update` projects under `/srv`, `/opt`, `/var/www` |
 | `pip` | `false` | `true` = scan, plan and `pip3 install --upgrade` the outdated packages the plan listed |
 
-`vmid` must be digits; `ssh` and `node` must be `[user@]host`. Booleans must be real YAML booleans. Anything else is an error, not a default.
+`vmid` must be digits; `guest` must be `lxc` or `vm`; `ssh` and `node` must be `[user@]host`. Booleans must be real YAML booleans. Anything else is an error, not a default.
 
 Example (`farrier.conf.example`):
 
@@ -113,7 +114,7 @@ flowchart LR
     I2 --> F2{critical removal, or<br/>hash != approved?}
     F2 -- yes --> G2[refused, nothing changed]
     F2 -- no --> J{snapshot?<br/>vmid + node set}
-    J -- yes --> K[pct snapshot farrier-&lt;timestamp&gt;]
+    J -- yes --> K[pct / qm snapshot farrier-&lt;timestamp&gt;]
     K --> L[apt full-upgrade<br/>noninteractive + autoremove]
     J -- no --> L
     L --> M{reboot-required?}
