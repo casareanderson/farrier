@@ -323,3 +323,12 @@ def test_failed_apt_prints_matching_rollback(f, monkeypatch):
     assert f"rollback: pct rollback 101 {snap} on pve@192.0.2.1" in str(e.value)
     snap_host = next(h_ for h_, c in fake.calls if "pct snapshot" in c)
     assert snap_host == "pve@192.0.2.1"
+
+
+def test_never_remove_covers_versioned_kernels():
+    nr = load().NEVER_REMOVE
+    for pkg in ("linux-image-6.1.0-28-amd64", "proxmox-kernel-6.8.12-4-pve", "pve-kernel-5.15", "grub-efi-amd64",
+                "grub-pc", "linux-image", "systemd", "openssh-server", "libc6", "proxmox-ve"):
+        assert nr.match(pkg), pkg
+    for pkg in ("systemd-timesyncd", "sudo-ldap", "linux-headers-6.1.0-28-amd64", "libc6-dev", "nginx"):
+        assert not nr.match(pkg), pkg

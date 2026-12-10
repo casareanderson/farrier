@@ -33,8 +33,10 @@ import subprocess
 import sys
 import time
 
-NEVER_REMOVE = re.compile(r"^(proxmox-ve|pve-manager|pve-kernel|proxmox-kernel-helper|systemd|openssh-server|sudo|"
-                          r"linux-image|grub|libc6|libc-bin)$")
+# Kernel and bootloader packages carry versions in their names (linux-image-6.1.0-28-amd64,
+# proxmox-kernel-6.8.12-4-pve, grub-efi-amd64), so those families match any suffix; the rest are exact names.
+NEVER_REMOVE = re.compile(r"^(proxmox-ve|pve-manager|proxmox-kernel-helper|systemd|openssh-server|sudo|libc6|libc-bin"
+                          r"|(?:pve-kernel|proxmox-kernel|linux-image|grub)(?:-[A-Za-z0-9.+~-]+)?)$")
 APT_ENV = "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
 APT_OPTS = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 CONF_PATHS = ("farrier.conf", "~/.config/farrier.conf")

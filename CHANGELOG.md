@@ -5,6 +5,8 @@
 Security fixes: the hard rules in [docs/SAFETY.md](docs/SAFETY.md) were partly only printed by `plan`. They are now
 enforced by `apply`.
 
+- Protected packages now include versioned kernel and bootloader names (`linux-image-6.1.0-28-amd64`,
+  `proxmox-kernel-6.8.12-4-pve`, `grub-efi-amd64`); before, only the bare names matched.
 - **`NEVER_REMOVE` enforced in `apply`.** `apply` re-plans right before it changes anything (before the snapshot) and
   refuses if a removal matches. `--yes` / `YES` can't override it. `autoremove --purge` is simulated after the
   upgrade and skipped if it would remove a protected package. `main` no longer prompts for a REFUSED plan.
