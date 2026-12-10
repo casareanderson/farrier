@@ -39,9 +39,11 @@ class FakeSSH:
         self.hypervisor, self.reboot_required, self.apt_rc = hypervisor, reboot_required, apt_rc
         self.npm_out, self.pip_out = npm_out, pip_out
         self.sims = 0
+        self.known_hosts = []
 
-    def __call__(self, host, cmd, timeout=600):
+    def __call__(self, host, cmd, timeout=600, known_hosts=None):
         self.calls.append((host, cmd))
+        self.known_hosts.append(known_hosts)
         if "apt-get -s full-upgrade" in cmd:
             self.sims += 1
             return 0, (self.apt_later if self.apt_later is not None and self.sims > 1 else self.apt)
@@ -215,7 +217,7 @@ def test_plan_shows_detected_hypervisor(f, monkeypatch):
 
 
 def test_probe_failure_counts_as_hypervisor(f, monkeypatch):
-    monkeypatch.setattr(f, "ssh", lambda host, cmd, timeout=600: (255, "ssh: connect timed out"))
+    monkeypatch.setattr(f, "ssh", lambda host, cmd, timeout=600, known_hosts=None: (255, "ssh: connect timed out"))
     assert f.detect_hypervisor(host()) is True
 
 
@@ -342,3 +344,146 @@ def test_never_remove_covers_versioned_kernels():
         assert nr.match(pkg), pkg
     for pkg in ("systemd-timesyncd", "sudo-ldap", "linux-headers-6.1.0-28-amd64", "libc6-dev", "nginx", "libc6-dev:amd64"):
         assert not nr.match(pkg), pkg
+
+
+# --- host-key pinning -------------------------------------------------------------------------------------------
+
+class FakeLocal:
+    """Stands in for the local `ssh -G` / `ssh-keygen -F` / `ssh` runs inside the real ssh()."""
+
+    def __init__(self, pinned=("192.0.2.10",), ssh_g=None):
+        self.argvs = []
+        self.pinned, self.ssh_g = set(pinned), ssh_g
+
+    def __call__(self, argv, **_kw):
+        self.argvs.append(argv)
+        if argv[:2] == ["ssh", "-G"]:
+            target = argv[2].rsplit("@", 1)[-1]
+            out = self.ssh_g if self.ssh_g is not None else f"user root\nhostname {target}\nport 22\n"
+            return _Proc(0, out)
+        if argv[:2] == ["ssh-keygen", "-F"]:
+            hit = argv[2] in self.pinned
+            return _Proc(0 if hit else 1, f"# Host {argv[2]} found: line 1\n{argv[2]} ssh-ed25519 AAAA\n" if hit else "")
+        if argv[0] == "ssh":
+            return _Proc(0, "__PLAIN__\n")
+        pytest.fail(f"unexpected local command {argv}")
+
+    def connects(self):
+        return [a for a in self.argvs if a[0] == "ssh" and a[1] != "-G"]
+
+
+class _Proc:
+    def __init__(self, rc, out):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+@pytest.fixture
+def kh(tmp_path):
+    p = tmp_path / "known_hosts"
+    p.write_text("192.0.2.10 ssh-ed25519 AAAA\n")
+    return str(p)
+
+
+def test_pinned_argv_is_strict():
+    argv = load().pinned_ssh_argv("root@192.0.2.10", "/x/known_hosts")
+    assert "StrictHostKeyChecking=yes" in argv and "UserKnownHostsFile=/x/known_hosts" in argv
+    assert "GlobalKnownHostsFile=/dev/null" in argv and "UpdateHostKeys=no" in argv
+    assert not any("accept-new" in a or "StrictHostKeyChecking=no" in a for a in argv)
+    assert argv[-1] == "root@192.0.2.10"
+
+
+def test_pinned_host_connects_with_strict_argv(f, monkeypatch, kh):
+    local = FakeLocal()
+    monkeypatch.setattr(f.subprocess, "run", local)
+    rc, out = f.ssh("root@192.0.2.10", "true", known_hosts=kh)
+    assert rc == 0
+    (argv,) = local.connects()
+    assert f"UserKnownHostsFile={kh}" in argv and "StrictHostKeyChecking=yes" in argv and argv[-1] == "true"
+    assert ["ssh-keygen", "-F", "192.0.2.10", "-f", kh] in local.argvs
+
+
+def test_unpinned_host_refused_before_connecting(f, monkeypatch, kh):
+    local = FakeLocal(pinned=())
+    monkeypatch.setattr(f.subprocess, "run", local)
+    with pytest.raises(RuntimeError, match="no pinned host key for 192.0.2.10"):
+        f.ssh("root@192.0.2.10", "true", known_hosts=kh)
+    assert local.connects() == []
+
+
+def test_missing_known_hosts_file_refused(f, monkeypatch, tmp_path):
+    local = FakeLocal()
+    monkeypatch.setattr(f.subprocess, "run", local)
+    with pytest.raises(RuntimeError, match="not found"):
+        f.ssh("root@192.0.2.10", "true", known_hosts=str(tmp_path / "nope"))
+    assert local.argvs == []
+
+
+def test_unresolvable_target_refused(f, monkeypatch, kh):
+    local = FakeLocal(ssh_g="")
+    monkeypatch.setattr(f.subprocess, "run", local)
+    with pytest.raises(RuntimeError, match="can't resolve"):
+        f.ssh("root@192.0.2.10", "true", known_hosts=kh)
+    assert local.connects() == []
+
+
+def test_pin_lookup_uses_port_and_alias(f, monkeypatch, kh):
+    local = FakeLocal(pinned=("[192.0.2.10]:2222",), ssh_g="hostname 192.0.2.10\nport 2222\n")
+    monkeypatch.setattr(f.subprocess, "run", local)
+    f.ssh("box", "true", known_hosts=kh)
+    local = FakeLocal(pinned=("pinned-alias",), ssh_g="hostname 192.0.2.10\nport 22\nhostkeyalias pinned-alias\n")
+    monkeypatch.setattr(f.subprocess, "run", local)
+    f.ssh("box", "true", known_hosts=kh)
+    assert len(local.connects()) == 1
+
+
+def test_unpinned_node_stops_apply_before_snapshot(f, monkeypatch, kh):
+    local = FakeLocal(pinned=("192.0.2.10",))   # the guest is pinned, its node isn't
+    monkeypatch.setattr(f.subprocess, "run", lambda argv, **kw: (
+        _Proc(0, "Reading package lists...\n" if "full-upgrade" in argv[-1] else "__PLAIN__\n")
+        if argv[0] == "ssh" and argv[1] != "-G" else local(argv, **kw)))
+    h = host(vmid="101", node="pve@192.0.2.1", known_hosts=kh)
+    approved = f.scan(h)["hash"]
+    with pytest.raises(RuntimeError, match="no pinned host key for 192.0.2.1 "):
+        f.apply(h, approved=approved)
+
+
+def test_known_hosts_option_order(f, monkeypatch, tmp_path):
+    monkeypatch.delenv("FARRIER_KNOWN_HOSTS", raising=False)
+    assert f.known_hosts_path(host()) == str(tmp_path / "home" / ".ssh" / "known_hosts")
+    monkeypatch.setenv("FARRIER_KNOWN_HOSTS", "/env/kh")
+    assert f.known_hosts_path(host()) == "/env/kh"
+    assert f.known_hosts_path(host(known_hosts="/conf/kh")) == "/conf/kh"
+
+
+def test_run_and_snapshot_pass_the_hosts_pin_file(f, monkeypatch):
+    fake = FakeSSH()
+    monkeypatch.setattr(f, "ssh", fake)
+    h = host(vmid="101", node="pve@192.0.2.1", known_hosts="/conf/kh")
+    f.apply(h, approved=f.scan(h)["hash"])
+    assert set(fake.known_hosts) == {"/conf/kh"}
+
+
+@pytest.mark.parametrize("bad", ["", "  ", 5, True, ["a"]])
+def test_bad_known_hosts_value_rejected(f, bad):
+    with pytest.raises(SystemExit, match="known_hosts"):
+        f.validate_host(host(known_hosts=bad))
+
+
+def test_real_ssh_keygen_finds_a_pin(f, monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("no ssh-keygen")
+    kh = tmp_path / "kh"
+    kh.write_text("192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPLACEHOLDERPLACEHOLDERPLACEHOLDERPLACEHOLDE\n")
+
+    def local(argv, **kw):
+        if argv[0] == "ssh-keygen":   # subprocess.run is patched out by the fixture; Popen is the real one
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+                out, _ = p.communicate(timeout=30)
+            return _Proc(p.returncode, out)
+        return FakeLocal()(argv, **kw)
+    monkeypatch.setattr(f.subprocess, "run", local)
+    f.require_pin("root@192.0.2.10", str(kh))
+    with pytest.raises(RuntimeError, match="no pinned host key"):
+        f.require_pin("root@192.0.2.99", str(kh))

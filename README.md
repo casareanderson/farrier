@@ -74,6 +74,7 @@ npm and pip lines appear only on hosts that opt in, and only when those scans fi
 | `ssh` | the host argument | SSH target, e.g. `root@192.0.2.10` |
 | `sudo` | `false` | wrap each remote command in `sudo sh -c` |
 | `vmid` | — | Proxmox container ID; enables snapshot + rollback |
+| `known_hosts` | `$FARRIER_KNOWN_HOSTS`, else `~/.ssh/known_hosts` | the pinned host keys for this host and its `node`; no entry = refused |
 | `node` | the `ssh` target | the Proxmox node that hosts the container |
 | `hypervisor` | `false` | `true` = upgrade the box but never auto-reboot it (a Proxmox box is also detected on its own) |
 | `npm` | `false` | `true` = scan, plan and `npm update` projects under `/srv`, `/opt`, `/var/www` |
@@ -97,7 +98,7 @@ hosts:
 
 ## How it works
 
-`farrier` is one Python file. Every command opens a non-interactive SSH session (`ssh -o BatchMode=yes`, key auth) to the target; `sudo: true` wraps the remote command in `sudo sh -c`. `plan` only reads: an apt dry-run, a hypervisor probe, and (when enabled) an npm scan and a pip scan; it prints a hash of the package set. `apply` takes a per-host lock, re-plans and refuses on a critical removal or a hash that isn't the approved one, then snapshots (when `vmid` is set), runs apt non-interactively (no second `apt-get update`), a checked `autoremove`, then npm and pip as best-effort when enabled, decides about the reboot and prints the rollback command.
+`farrier` is one Python file. Every command opens a non-interactive SSH session (`ssh -o BatchMode=yes`, key auth, `StrictHostKeyChecking=yes` against one known_hosts file) to the target, and refuses a target or node whose host key isn't pinned there; `sudo: true` wraps the remote command in `sudo sh -c`. `plan` only reads: an apt dry-run, a hypervisor probe, and (when enabled) an npm scan and a pip scan; it prints a hash of the package set. `apply` takes a per-host lock, re-plans and refuses on a critical removal or a hash that isn't the approved one, then snapshots (when `vmid` is set), runs apt non-interactively (no second `apt-get update`), a checked `autoremove`, then npm and pip as best-effort when enabled, decides about the reboot and prints the rollback command.
 
 ```mermaid
 flowchart LR

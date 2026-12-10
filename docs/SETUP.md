@@ -15,6 +15,21 @@ or just:
 ./farrier plan root@192.0.2.10
 ```
 
+## Host keys
+
+`farrier` only talks to boxes whose host key is already pinned. By default the pins are `~/.ssh/known_hosts`; use a
+file of its own with `$FARRIER_KNOWN_HOSTS` or per host:
+
+```yaml
+hosts:
+  box:
+    ssh: root@192.0.2.10
+    known_hosts: ~/.config/farrier/known_hosts
+```
+
+A box (or its `node`) with no entry in that file is refused before connecting. `farrier` never writes the file:
+check the key on the box's console and add the line yourself. See [SAFETY.md](SAFETY.md#host-keys-are-pinned).
+
 ## Proxmox snapshot + rollback
 
 To get a snapshot before every apply (and a rollback command in the report), set `vmid` + `node`:
